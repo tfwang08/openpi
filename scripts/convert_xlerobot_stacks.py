@@ -1,9 +1,14 @@
 """Convert accepted tabletop recordings to OpenPI's local LeRobot v2.1 format."""
 
 import argparse
+from collections import Counter
+from collections import defaultdict
 from contextlib import ExitStack
+from itertools import islice
+from itertools import zip_longest
 import json
 from pathlib import Path
+import random
 import re
 import tempfile
 
@@ -76,18 +81,81 @@ def read_episode(path, expected):
     return meta, state, action, timestamps
 
 
+DEFAULT_REPO = "local/xlerobot_tabletop_stack"
+HOLDOUT_PER_GROUP = 25
+
+
+def holdout_group(entry):
+    return "recovery" if entry.get("scenario") else "ordinary"
+
+
+def frozen_holdout(entries, path):
+    """Reserve complete scene seeds once, even if collection order or dataset size changes."""
+    if not path.exists():
+        counts = Counter(entry["seed"] for _, entry in entries)
+        strata = {"ordinary": defaultdict(list), "recovery": defaultdict(list)}
+        for _, entry in entries:
+            seed = entry["seed"]
+            if counts[seed] == 1:
+                strata[holdout_group(entry)][str(entry.get("scenario") or entry["blocks"])].append(seed)
+
+        rng = random.Random(0)
+        selected = {}
+        for group, buckets in strata.items():
+            pools = [sorted(buckets[k]) for k in sorted(buckets)]
+            rng.shuffle(pools)
+            for pool in pools:
+                rng.shuffle(pool)
+            interleaved = (seed for row in zip_longest(*pools) for seed in row if seed is not None)
+            selected[group] = list(islice(interleaved, HOLDOUT_PER_GROUP))
+            if len(selected[group]) < HOLDOUT_PER_GROUP:
+                raise ValueError(f"Need {HOLDOUT_PER_GROUP} distinct {group} scenes to prepare the open-loop split.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(selected, f, indent=2)
+            f.write("\n")
+        try:
+            path.hardlink_to(tmp)
+        except FileExistsError:
+            pass  # Another exporter published the manifest first.
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    selected = json.loads(path.read_text())
+    if (
+        set(selected) != {"ordinary", "recovery"}
+        or any(len(v) != HOLDOUT_PER_GROUP for v in selected.values())
+        or len(set(selected["ordinary"] + selected["recovery"])) != 2 * HOLDOUT_PER_GROUP
+    ):
+        raise ValueError(f"Invalid open-loop split manifest: {path}")
+    return {seed: group for group, seeds in selected.items() for seed in seeds}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("collections", nargs="+", type=Path, help="Dataset directories containing dataset.json")
-    parser.add_argument("--repo-id", default="local/xlerobot_tabletop_stack")
+    parser.add_argument("--repo-id", default=DEFAULT_REPO)
+    parser.add_argument(
+        "--split",
+        choices=("train", "open-loop", "prepare"),
+        help="The production dataset defaults to train. Open-loop writes a separate dataset. "
+        "Prepare freezes the seed list without converting videos.",
+    )
     parser.add_argument("--limit", type=int, help="Maximum episodes to export per collection.")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive.")
     if not re.fullmatch(r"local/[a-z][a-z0-9_]*", args.repo_id):
         parser.error("Use a local/name dataset ID")
-    output = (HF_LEROBOT_HOME / args.repo_id).resolve()
-    if output.exists():
+    if args.repo_id == DEFAULT_REPO + "_open_loop":
+        parser.error("Use --split open-loop with the training repo ID to create the held-out dataset.")
+    split = args.split or ("train" if args.repo_id == DEFAULT_REPO else None)
+    if split and args.limit is not None:
+        parser.error("For a limited preview, use a separate --repo-id and omit --split.")
+    repo_id = args.repo_id + "_open_loop" if split == "open-loop" else args.repo_id
+    output = (HF_LEROBOT_HOME / repo_id).resolve()
+    if split != "prepare" and output.exists():
         parser.error(f"Dataset already exists: {output}")
     entries, sources = [], set()
     for directory in args.collections:
@@ -104,10 +172,25 @@ def main():
     if not entries:
         parser.error("No accepted episodes were indexed")
 
+    if split:
+        manifest = (HF_LEROBOT_HOME / args.repo_id).with_suffix(".open_loop.json")
+        held_out = frozen_holdout(entries, manifest)
+        if split == "train":
+            entries = [(p, e) for p, e in entries if e["seed"] not in held_out]
+            if not entries:
+                parser.error("No training episodes remain after reserving the open-loop split.")
+        else:
+            entries = [(p, e) for p, e in entries if held_out.get(e["seed"]) == holdout_group(e)]
+            if Counter(e["seed"] for _, e in entries) != Counter(held_out.keys()):
+                parser.error(f"The collections must contain exactly one match for each held-out episode in {manifest}.")
+        if split == "prepare":
+            print(f"Reserved {len(entries)} open-loop episodes in {manifest}", flush=True)
+            return
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".stack-export-") as stage:
         staging = Path(stage) / "dataset"
-        export(args.repo_id, staging, entries)
+        export(repo_id, staging, entries)
         generate(staging, staging / "meta/subtasks.jsonl")
         staging.rename(output)
     print(output, flush=True)
