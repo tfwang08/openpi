@@ -15,13 +15,16 @@ Cover each frame exactly once. The optional `instruction` must be consistent thr
 For ordinary XLeRobot tabletop recordings converted with the provenance-preserving exporter, run the labeler on the dataset directory. It matches recorded phase, arm and block identity with the scene generator’s color palette. It writes a metadata sidecar and refuses to replace different annotations. Use `--output` to preview a revision. The recovery labeler uses the recorded arm and block for each attempt, including a hand switch or a second placement at the same level after a collapse. Frames marked `"train":false` are excluded from both objectives. Neighboring chunks stop at the boundary. A physically blocked episode can teach the robot to leave an unreachable block. Human or offline video annotations can use the same interval format. Review frames against the annotation boundaries before training.
 
 ```bash
-# Export accepted raw collections together, including their interval labels.
-python scripts/convert_xlerobot_stacks.py "$ORDINARY_COLLECTION" "$RECOVERY_COLLECTION"
+# Reserve 25 ordinary and 25 recovery episodes. Either export reuses the same manifest.
+python scripts/convert_xlerobot_stacks.py "$ORDINARY_COLLECTION" "$RECOVERY_COLLECTION" --split train
+python scripts/convert_xlerobot_stacks.py "$ORDINARY_COLLECTION" "$RECOVERY_COLLECTION" --split open-loop
 # For an already converted dataset, add or verify the sidecar independently.
 python scripts/label_stack_subtasks.py "$HF_LEROBOT_HOME/local/xlerobot_tabletop_stack"
 python scripts/compute_norm_stats.py --config-name pi05_xlerobot_subtasks
 python scripts/train.py pi05_xlerobot_subtasks --exp-name xlerobot-subtasks
 ```
+
+The training dataset is `local/xlerobot_tabletop_stack`. Its normalization statistics use training frames only. Open-loop evaluation uses `local/xlerobot_tabletop_stack_open_loop`. Entire scenes are held out by seed, with ordinary episodes sampled across block counts and recovery episodes across disturbance types. The first split writes the seed list alongside the training dataset in `xlerobot_tabletop_stack.open_loop.json`. Keep this file when adding episodes or re-exporting. Use `--split prepare` to freeze the list before converting videos.
 
 The preset reads base parameters from `weights/pi05_base/params`. On GB10 run Python commands with the project's `./run-policy-python` launcher and set `HF_LEROBOT_HOME` to the exported dataset collection root. PyTorch training uses the repository's usual patched Transformers installation and PyTorch checkpoint conversion.
 
