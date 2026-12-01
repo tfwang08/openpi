@@ -12,13 +12,16 @@ class BrokerTest(unittest.TestCase):
         requests = []
 
         class Policy:
+            metadata = {"rtc_action_horizon": 6, "rtc_max_delay": 2, "rtc_required": True}
+
             def infer(self, obs):
                 t = int(obs["state"][0])
                 requests.append(obs)
-                if "rtc" in obs:
+                continuation = "actions" in obs["rtc"]
+                if continuation:
                     started.set()
                     assert release.wait(5)
-                return {"actions": np.arange(t, t + 6)[:, None], "rtc_applied": "rtc" in obs}
+                return {"actions": np.arange(t, t + 6)[:, None], "rtc_applied": continuation}
 
             def reset(self):
                 pass
@@ -38,4 +41,5 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(tick(6), 6)
             broker.reset()
             self.assertEqual(tick(0), 0)
-            self.assertNotIn("rtc", requests[-1])
+            self.assertEqual(requests[0]["rtc"], {"start": True})
+            self.assertEqual(requests[-1]["rtc"], {"start": True})

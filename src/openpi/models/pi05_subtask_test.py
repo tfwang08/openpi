@@ -109,7 +109,9 @@ class SubtaskTest(unittest.TestCase):
             rtc_max_delay = 2
             sample_actions = None
 
-            def sample_actions_with_subtask(self, rng, obs, *, rtc_target, rtc_weights):
+            def sample_actions_with_subtask(self, rng, obs, *, rtc_target=None, rtc_weights=None):
+                if rtc_target is None:
+                    return jnp.zeros((1, 5, 32)), jnp.array([[4, 1]])
                 self.target, self.weights = np.asarray(rtc_target), np.asarray(rtc_weights)
                 assert obs.subtask_tokens is None
                 return rtc_target, jnp.array([[4, 1]])
@@ -133,6 +135,11 @@ class SubtaskTest(unittest.TestCase):
             "state": np.arange(12, dtype=np.float32),
             "rtc": {"actions": np.full((3, 12), 20.0), "delay": 1},
         }
+        with self.assertRaisesRegex(ValueError, "requires RTC"):
+            policy.infer({k: v for k, v in request.items() if k != "rtc"})
+        initial = policy.infer({**request, "rtc": {"start": True}})
+        self.assertEqual(initial["actions"].shape, (5, 12))
+        self.assertNotIn("rtc_applied", initial)
         result = policy.infer(request)
         self.assertTrue(result["rtc_applied"])
         self.assertEqual(result["subtask"], "Pick up.")
@@ -164,6 +171,9 @@ class SubtaskTest(unittest.TestCase):
         np.testing.assert_allclose(values, loss(key, obs, actions.at[:, 2].set(777)), atol=1e-5)
         grad = nnx.jit(nnx.grad(lambda m: m.compute_loss(key, obs, actions).mean()))(model)
         self.assertGreater(float(jnp.linalg.norm(grad.action_out_proj.kernel.value)), 0)
+        # The padded (text-only) position isolates the two AR objectives from flow.
+        changed = obs.replace(fast_action_tokens=jnp.array([[313, 1, 0]]))
+        self.assertFalse(np.isclose(values[0, 2], np.asarray(loss(key, changed, actions))[0, 2]))
         weights = jnp.zeros_like(actions).at[:, 0].set(1)
         sample = nnx_utils.module_jit(model.sample_actions_with_subtask)
         guided, _ = sample(key, obs, num_steps=2, rtc_target=actions, rtc_weights=weights)

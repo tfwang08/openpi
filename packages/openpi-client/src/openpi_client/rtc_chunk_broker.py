@@ -13,12 +13,14 @@ class RTCChunkBroker(BasePolicy):
     def __init__(self, policy, *, execution_steps, delay_steps):
         if type(execution_steps) is not int or execution_steps < 1 or type(delay_steps) is not int or delay_steps < 0:
             raise ValueError("Expected a positive execution stride and a nonnegative delay in ticks.")
-        if hasattr(policy, "get_server_metadata"):
-            metadata = policy.get_server_metadata()
+        get_metadata = getattr(policy, "get_server_metadata", None)
+        metadata = get_metadata() if get_metadata else getattr(policy, "metadata", None)
+        if metadata is not None:
             if not metadata.get("rtc_action_horizon"):
                 raise ValueError("The policy server does not advertise RTC support.")
             if metadata.get("rtc_max_delay") and delay_steps > metadata["rtc_max_delay"]:
                 raise ValueError("The requested delay exceeds the checkpoint training range.")
+        self._explicit_start = bool(metadata and metadata.get("rtc_required"))
         self._policy = policy
         self._stride = execution_steps
         self._delay = delay_steps
@@ -45,7 +47,8 @@ class RTCChunkBroker(BasePolicy):
         if self._closed:
             raise RuntimeError("This RTC broker has been closed.")
         if self._chunk is None:
-            self._install(self._policy.infer(obs), 0)
+            initial = {**obs, "rtc": {"start": True}} if self._explicit_start else obs
+            self._install(self._policy.infer(initial), 0)
         if self._pending is not None:
             elapsed = self._cursor - self._submitted_at
             exhausted = self._cursor == len(self._chunk["actions"])

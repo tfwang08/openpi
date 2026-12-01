@@ -1,6 +1,6 @@
 # Train and serve hierarchical π0.5
 
-The `pi05_xlerobot_subtasks` configuration starts from the official π0.5 base weights. It implements the two conditional predictions in Figure 3 and Section IV of the [π0.5 paper](https://arxiv.org/html/2504.16054v1#S4). The camera encoder and language backbone are shared. The planner generates the next subtask from the current images and the overall instruction. The flow expert sees image features, subtask text and normalized proprioception. It receives a fresh context without the overall instruction.
+The stacking experiment uses `pi05_xlerobot_subtasks_rtc` for training and evaluation. It starts from the official π0.5 base weights. It implements the two conditional predictions in Figure 3 and Section IV of the [π0.5 paper](https://arxiv.org/html/2504.16054v1#S4). The camera encoder and language backbone are shared. The planner generates the next subtask from the current images and the overall instruction. The flow expert sees image features, subtask text and normalized proprioception. It receives a fresh context without the overall instruction.
 
 ## Prepare supervision
 
@@ -20,8 +20,8 @@ python scripts/convert_xlerobot_stacks.py "$ORDINARY_COLLECTION" "$RECOVERY_COLL
 python scripts/convert_xlerobot_stacks.py "$ORDINARY_COLLECTION" "$RECOVERY_COLLECTION" --split open-loop
 # For an already converted dataset, add or verify the sidecar independently.
 python scripts/label_stack_subtasks.py "$HF_LEROBOT_HOME/local/xlerobot_tabletop_stack"
-python scripts/compute_norm_stats.py --config-name pi05_xlerobot_subtasks
-python scripts/train.py pi05_xlerobot_subtasks --exp-name xlerobot-subtasks
+python scripts/compute_norm_stats.py --config-name pi05_xlerobot_subtasks_rtc
+python scripts/train.py pi05_xlerobot_subtasks_rtc --exp-name xlerobot-rtc
 ```
 
 The training dataset is `local/xlerobot_tabletop_stack`. Its normalization statistics use training frames only. Open-loop evaluation uses `local/xlerobot_tabletop_stack_open_loop`. Entire scenes are held out by seed, with ordinary episodes sampled across block counts and recovery episodes across disturbance types. The first split writes the seed list alongside the training dataset in `xlerobot_tabletop_stack.open_loop.json`. Keep this file when adding episodes or re-exporting. Use `--split prepare` to freeze the list before converting videos.
@@ -32,12 +32,12 @@ For a live raw collection, running the labeler on its directory writes `subtasks
 
 ## Objectives and inference
 
-The preset combines causal next-token cross-entropy on subtask text, auxiliary cross-entropy on FAST actions, and flow matching with coefficient 10. Cross-entropy is averaged over non-padding tokens separately for each AR target. No auxiliary action token is exposed to the continuous action expert. Set `--model.fast-action-length 0` on the training command for the text-and-flow ablation. The full preset uses the official `physical-intelligence/fast` tokenizer for training. Use `--model.fast-processor-path /path/to/tokenizer` for a local copy. The decoder uses the existing tied language embedding table, so the base parameter tree loads directly.
+The preset combines causal next-token cross-entropy on subtask text, auxiliary cross-entropy on FAST actions, and flow matching with coefficient 10. Cross-entropy is averaged over non-padding tokens separately for each AR target. No auxiliary action token is exposed to the continuous action expert. FAST action tokens supervise the shared backbone during joint training. Gradients from the flow loss also reach the shared backbone. The full preset uses the official `physical-intelligence/fast` tokenizer for training. Use `--model.fast-processor-path /path/to/tokenizer` for a local copy. The decoder uses the existing tied language embedding table, so the base parameter tree loads directly.
 
 ```bash
 python scripts/serve_policy.py policy:checkpoint \
-  --policy.config pi05_xlerobot_subtasks \
-  --policy.dir checkpoints/pi05_xlerobot_subtasks/xlerobot-subtasks/STEP
+  --policy.config pi05_xlerobot_subtasks_rtc \
+  --policy.dir checkpoints/pi05_xlerobot_subtasks_rtc/xlerobot-rtc/STEP
 ```
 
 Replace `STEP` with the saved checkpoint step. Supply `images` with `head_rgb`, `left_wrist`, and `right_wrist`, the 12 joint readings in `state`, and the overall `prompt`. Each `infer` call decodes one subtask greedily and returns its text in `subtask` alongside the continuous `actions` chunk. The client decides how many actions to execute before requesting a fresh observation. There is no shared plan cache between clients. The public policy reports an error for an empty or unterminated subtask. Simulated block identities, phase, layer and material are used only by the offline labeler.
@@ -48,15 +48,13 @@ This implements hierarchical robot post-training and inference. The authors’ h
 
 Use `pi05_xlerobot_subtasks_rtc` to fine-tune with simulated control delay. It uses the same split and subtask/FAST supervision as the baseline. Sample a delay uniformly from zero through six ticks, capped to leave one valid action before the subtask boundary. Supply clean demonstration actions at noise time zero for the prefix. Only valid suffix actions contribute to the flow loss. Six ticks span 0.4 s at 15 Hz. Tune this initial setting using measured end-to-end latency. The preset adds no parameters. For PyTorch, use the fork's updated Transformers replacement from the repository setup instructions.
 
+For open-loop evaluation, start the checkpoint server above and run the following command in a second terminal. It replays the held-out episodes at the recorded control rate with the same RTC broker used for robot control. Each episode reports how many ticks used a confirmed RTC continuation and how often the active subtask matched the annotation on scorable frames. The policy receives camera images, joint state, the overall prompt and its own queued commands. Scoring labels and demonstrated commands stay on the evaluator. Physical stacking success requires a separate closed-loop rollout.
+
 ```sh
-python scripts/compute_norm_stats.py --config-name pi05_xlerobot_subtasks_rtc
-python scripts/train.py pi05_xlerobot_subtasks_rtc --exp-name xlerobot-rtc
-python scripts/serve_policy.py policy:checkpoint \
-    --policy.config pi05_xlerobot_subtasks_rtc \
-    --policy.dir checkpoints/pi05_xlerobot_subtasks_rtc/xlerobot-rtc/STEP
+python scripts/eval_xlerobot_rtc.py --port 8000
 ```
 
-Serve each checkpoint with its training configuration. With the RTC preset, the sampler holds the committed prefix fixed at each flow step. With the original XLeRobot π0.5 preset and an existing checkpoint, the sampler uses inference-time endpoint guidance with an exponentially tapered overlap and a guidance cap of five. Both presets support synchronous calls without a prefix.
+Serve each checkpoint with its training configuration. The RTC stacking preset requires an explicit episode start or queued actions on every request. The broker handles both automatically. The original `pi05_xlerobot_subtasks` configuration remains available for older checkpoints.
 
 On the robot client, install the fork's `packages/openpi-client` and wrap its websocket policy once per control loop. The first call obtains the initial chunk. On subsequent calls the broker starts a background request after the execution stride, using the latest observation and the remaining absolute joint commands. The server expresses those commands relative to the newly observed arm positions and applies checkpoint normalization. The gripper targets stay absolute. The broker discards ticks executed while the reply was in flight. If the buffer empties first, the next tick waits for a command. Measure end-to-end inference latency and choose the delay and execution stride in controller ticks.
 

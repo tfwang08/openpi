@@ -63,6 +63,7 @@ class Policy(BasePolicy):
         if rtc_shape is not None:
             self._metadata["rtc_action_horizon"] = rtc_shape[0]
             self._metadata["rtc_max_delay"] = model.rtc_max_delay
+            self._metadata["rtc_required"] = model.rtc_max_delay > 0
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
@@ -85,6 +86,13 @@ class Policy(BasePolicy):
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         rtc = inputs.pop("rtc", None)
+        if self._metadata.get("rtc_required") and rtc is None:
+            raise ValueError("This checkpoint requires RTC. Start each episode with RTCChunkBroker.")
+        rtc_start = isinstance(rtc, dict) and set(rtc) == {"start"} and rtc["start"] is True
+        if rtc_start:
+            if self._rtc_shape is None:
+                raise ValueError("This serving configuration has no RTC action adapter.")
+            rtc = None  # No commands have been queued at the first observation.
         if self._subtask_tokenizer is not None:
             # Offline replay may pass a whole dataset row. Only observations belong in the policy.
             for key in ("actions", "subtask", "subtask_tokens", "fast_action_tokens", "action_loss_mask"):
