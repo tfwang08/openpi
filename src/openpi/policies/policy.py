@@ -30,6 +30,8 @@ class Policy(BasePolicy):
         *,
         rng: at.KeyArrayLike | None = None,
         transforms: Sequence[_transforms.DataTransformFn] = (),
+        model_transforms: Sequence[_transforms.DataTransformFn] = (),
+        rtc_shape: tuple[int, int] | None = None,
         output_transforms: Sequence[_transforms.DataTransformFn] = (),
         sample_kwargs: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
@@ -40,6 +42,8 @@ class Policy(BasePolicy):
 
         Args:
             model: The model to use for action sampling.
+            model_transforms: Tokenization and padding applied after robot-space normalization.
+            rtc_shape: Action horizon and padded width for adapters accepting absolute RTC commands.
             rng: Random number generator key for JAX models. Ignored for PyTorch models.
             transforms: Input data transformations to apply before inference.
             output_transforms: Output data transformations to apply after inference.
@@ -51,9 +55,14 @@ class Policy(BasePolicy):
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
+        self._model_transform = _transforms.compose(model_transforms)
+        self._rtc_shape = rtc_shape
         self._output_transform = _transforms.compose(output_transforms)
         self._sample_kwargs = sample_kwargs or {}
-        self._metadata = metadata or {}
+        self._metadata = dict(metadata or {})
+        if rtc_shape is not None:
+            self._metadata["rtc_action_horizon"] = rtc_shape[0]
+            self._metadata["rtc_max_delay"] = model.rtc_max_delay
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
@@ -75,11 +84,41 @@ class Policy(BasePolicy):
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        rtc = inputs.pop("rtc", None)
         if self._subtask_tokenizer is not None:
             # Offline replay may pass a whole dataset row. Only observations belong in the policy.
             for key in ("actions", "subtask", "subtask_tokens", "fast_action_tokens", "action_loss_mask"):
                 inputs.pop(key, None)
+        if rtc is not None:
+            if self._rtc_shape is None:
+                raise ValueError("This serving configuration has no RTC action adapter.")
+            if not isinstance(rtc, dict) or not {"actions", "delay"} <= rtc.keys():
+                raise ValueError("RTC requires the remaining absolute actions and delay in control ticks.")
+            actions = np.asarray(rtc["actions"], dtype=np.float32)
+            delay = rtc["delay"]
+            if actions.ndim != 2 or not 0 < len(actions) <= self._rtc_shape[0]:
+                raise ValueError("RTC overlap must contain between one and a full horizon of actions.")
+            if type(delay) is not int or not 0 <= delay <= len(actions):
+                raise ValueError("RTC delay must be an integer within the supplied overlap.")
+            if self._model.rtc_max_delay and delay > self._model.rtc_max_delay:
+                raise ValueError("Requested RTC delay exceeds the configured training range.")
+            inputs["actions"] = actions.copy()
         inputs = self._input_transform(inputs)
+        rtc_kwargs = {}
+        if rtc is not None:
+            # The data adapter rebases absolute targets on the NEW observed joints and normalizes them.
+            # Remove these actions before text/FAST tokenization: they are actuator commands, not labels.
+            prefix = inputs.pop("actions")
+            n, dims = prefix.shape
+            horizon, width = self._rtc_shape
+            target = np.zeros((1, horizon, width), dtype=np.float32)
+            weights = np.zeros_like(target)
+            target[0, :n, :dims] = prefix
+            ramp = np.clip((n - np.arange(n)) / (n - delay + 1), 0.0, 1.0)
+            weights[0, :n, :dims] = (ramp * np.expm1(ramp) / np.expm1(1.0))[:, None]
+            weights[0, :delay, :dims] = 1.0
+            rtc_kwargs = {"rtc_target": target, "rtc_weights": weights}
+        inputs = self._model_transform(inputs)
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
             inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
@@ -91,6 +130,10 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        for key, value in rtc_kwargs.items():
+            sample_kwargs[key] = (
+                torch.as_tensor(value, device=self._pytorch_device) if self._is_pytorch_model else jnp.asarray(value)
+            )
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 
@@ -100,7 +143,13 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        prediction = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
+        if self._is_pytorch_model and rtc is not None and self._subtask_tokenizer is None:
+            # Use the eager sampler for the input gradient even when plain torch inference is compiled.
+            prediction, _ = self._model.sample_actions_with_subtask(
+                sample_rng_or_pytorch_device, observation, **sample_kwargs
+            )
+        else:
+            prediction = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
         if self._subtask_tokenizer is not None:
             actions, ids = prediction
             ids = ids[0].detach().cpu().numpy() if self._is_pytorch_model else np.asarray(ids[0])
@@ -119,6 +168,8 @@ class Policy(BasePolicy):
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
         outputs = self._output_transform(outputs)
+        if rtc is not None:
+            outputs["rtc_applied"] = True
         if self._subtask_tokenizer is not None:
             outputs["subtask"] = subtask
         outputs["policy_timing"] = {

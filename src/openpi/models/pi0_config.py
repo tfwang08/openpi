@@ -35,6 +35,8 @@ class Pi0Config(_model.BaseModelConfig):
     # Zero selects the original flow-only policy. A positive budget includes EOS.
     subtask_length: int = 0
     flow_loss_weight: float = 10.0
+    # Largest simulated control delay (inclusive); zero selects ordinary flow matching.
+    rtc_max_delay: int = 0
     # Optional discrete-action AR supervision, independent of the flow head.
     fast_action_length: int = 0
     fast_processor_path: str = "physical-intelligence/fast"
@@ -44,6 +46,8 @@ class Pi0Config(_model.BaseModelConfig):
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
+        if not 0 <= self.rtc_max_delay < self.action_horizon or (self.rtc_max_delay and not self.pi05):
+            raise ValueError("RTC training requires pi0.5 and a delay smaller than the action horizon.")
         if self.subtask_length and (not self.pi05 or not 2 <= self.subtask_length < self.max_token_len):
             raise ValueError("Hierarchical pi0.5 needs a subtask budget between 2 and max_token_len - 1.")
         if self.fast_action_length and (not self.subtask_length or self.fast_action_length < 2):

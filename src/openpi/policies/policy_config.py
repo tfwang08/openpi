@@ -79,8 +79,11 @@ def create_trained_policy(
             transforms.InjectDefaultPrompt(default_prompt),
             *data_config.data_transforms.inputs,
             transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
-            *data_config.model_transforms.inputs,
         ],
+        model_transforms=data_config.model_transforms.inputs,
+        rtc_shape=(train_config.model.action_horizon, train_config.model.action_dim)
+        if isinstance(train_config.data, _config.LeRobotXLeRobotDataConfig) and getattr(train_config.model, "pi05", False)
+        else None,
         output_transforms=[
             *data_config.model_transforms.outputs,
             transforms.Unnormalize(norm_stats, use_quantiles=data_config.use_quantile_norm),

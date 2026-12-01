@@ -13,10 +13,13 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 
+from openpi import transforms
 from openpi.models import pi0_config
 from openpi.models import siglip
 from openpi.models_pytorch import gemma_pytorch
 from openpi.models_pytorch import pi0_pytorch
+from openpi.policies import policy as serving
+from openpi.policies import xlerobot_policy
 from openpi.shared import nnx_utils
 from openpi.training.subtasks import SubtaskAnnotations
 
@@ -87,6 +90,9 @@ class SubtaskTest(unittest.TestCase):
         np.testing.assert_array_equal(ids, replay_ids)
         np.testing.assert_allclose(output, replay, atol=1e-5)
         self.assertEqual(output.shape, actions.shape)
+        guided, _ = sample(key, obs, num_steps=1, rtc_target=output + 1, rtc_weights=jnp.ones_like(output))
+        self.assertTrue(np.isfinite(guided).all())
+        self.assertFalse(np.allclose(guided, output))
         prefix, valid, _ = model.embed_prefix(obs)
         x, _ = model._execution_prefix(prefix, valid, obs, obs.subtask_tokens)
         y, _ = model._execution_prefix(prefix, valid, obs, jnp.array([[21, 22, 1, 0]]))
@@ -96,6 +102,73 @@ class SubtaskTest(unittest.TestCase):
         p2, v2, _ = model.embed_prefix(obs2)
         z, _ = model._execution_prefix(p2, v2, obs2, obs.subtask_tokens)
         np.testing.assert_array_equal(x, z)
+
+    def test_rtc_policy_rebases_commands(self):
+        class Probe:
+            subtask_length = 4
+            rtc_max_delay = 2
+            sample_actions = None
+
+            def sample_actions_with_subtask(self, rng, obs, *, rtc_target, rtc_weights):
+                self.target, self.weights = np.asarray(rtc_target), np.asarray(rtc_weights)
+                assert obs.subtask_tokens is None
+                return rtc_target, jnp.array([[4, 1]])
+
+        model = Probe()
+        mask = xlerobot_policy.ARM_DELTA_MASK
+        stats = {"actions": transforms.NormStats(mean=np.zeros(12), std=np.full(12, 2.0))}
+        with mock.patch.object(nnx_utils, "module_jit", side_effect=lambda f: f), mock.patch.object(
+            serving, "PaligemmaTokenizer"
+        ) as tokenizer:
+            tokenizer.return_value.decode_subtask.return_value = "Pick up."
+            policy = serving.Policy(
+                model, rtc_shape=(5, 32),
+                transforms=[xlerobot_policy.XLeRobotInputs(), transforms.DeltaActions(mask), transforms.Normalize(stats)],
+                model_transforms=[transforms.PadStatesAndActions(32)],
+                output_transforms=[transforms.Unnormalize(stats), transforms.AbsoluteActions(mask),
+                                   xlerobot_policy.XLeRobotOutputs()],
+            )
+        request = {
+            "images": {k: np.zeros((32, 32, 3), np.uint8) for k in xlerobot_policy.CAMERA_KEYS},
+            "state": np.arange(12, dtype=np.float32),
+            "rtc": {"actions": np.full((3, 12), 20.0), "delay": 1},
+        }
+        result = policy.infer(request)
+        self.assertTrue(result["rtc_applied"])
+        self.assertEqual(result["subtask"], "Pick up.")
+        np.testing.assert_allclose(result["actions"][:3], 20.0, atol=2e-5)
+        expected = (20 - np.where(mask, request["state"], 0)) / 2
+        np.testing.assert_allclose(model.target[0, 0, :12], expected, rtol=1e-5)
+        np.testing.assert_array_equal(model.weights[0, 0, :12], 1)
+        self.assertTrue(0 < model.weights[0, 2, 0] < model.weights[0, 1, 0] < 1)
+        self.assertFalse(model.weights[:, 3:].any())
+        self.assertFalse(model.weights[..., 12:].any())
+
+    def test_rtc_jax(self):
+        cfg, obs = example()
+        cfg = dataclasses.replace(cfg, rtc_max_delay=2)
+        original = siglip.Module
+        with mock.patch.object(siglip, "Module", side_effect=lambda **kw: original(**{**kw, "variant": "mu/32"})):
+            model = cfg.create(jax.random.key(0))
+        actions = cfg.fake_act() + 0.7
+        obs = obs.replace(action_loss_mask=jnp.array([[True, True, False]]))
+        loss = nnx_utils.module_jit(model.compute_loss)
+        # Find a draw with one committed step. The last (invalid) step contains only the AR loss.
+        for seed in range(16):
+            key = jax.random.key(seed)
+            values = np.asarray(loss(key, obs, actions))
+            if values[0, 0] == values[0, 2]:
+                break
+        self.assertEqual(values[0, 0], values[0, 2])
+        self.assertGreater(values[0, 1], values[0, 2])
+        np.testing.assert_allclose(values, loss(key, obs, actions.at[:, 2].set(777)), atol=1e-5)
+        grad = nnx.jit(nnx.grad(lambda m: m.compute_loss(key, obs, actions).mean()))(model)
+        self.assertGreater(float(jnp.linalg.norm(grad.action_out_proj.kernel.value)), 0)
+        weights = jnp.zeros_like(actions).at[:, 0].set(1)
+        sample = nnx_utils.module_jit(model.sample_actions_with_subtask)
+        guided, _ = sample(key, obs, num_steps=2, rtc_target=actions, rtc_weights=weights)
+        np.testing.assert_array_equal(guided[:, 0], actions[:, 0])
+        self.assertTrue(np.isfinite(guided).all())
 
     def test_torch(self):
         cfg, obs = example()
@@ -129,6 +202,28 @@ class SubtaskTest(unittest.TestCase):
         torch.testing.assert_close(y, replay)
         torch.testing.assert_close(ids, replay_ids)
         self.assertTrue(torch.isfinite(y).all())
+        weights = torch.zeros_like(acts)
+        weights[:, 0] = 1
+        target = torch.ones_like(acts)
+        guided, _ = model.sample_actions_with_subtask(
+            "cpu", obs, num_steps=2, noise=acts, rtc_target=target, rtc_weights=weights
+        )
+        self.assertTrue(torch.isfinite(guided).all())
+        self.assertFalse(torch.allclose(guided, model.sample_actions_with_subtask("cpu", obs, num_steps=2, noise=acts)[0]))
+        model.rtc_max_delay = 2
+        obs = dataclasses.replace(obs, action_loss_mask=torch.tensor([[True, True, False]]))
+        with mock.patch("torch.rand", return_value=torch.tensor([0.75])):
+            losses = model(obs, acts, noise=target, time=torch.tensor([0.5]))
+        torch.testing.assert_close(losses[:, 0], losses[:, 2])
+        self.assertGreater(losses[:, 1].mean().item(), losses[:, 2].mean().item())
+        model.zero_grad()
+        losses.mean().backward()
+        self.assertGreater(model.action_out_proj.weight.grad.norm().item(), 0)
+        guided, _ = model.sample_actions_with_subtask(
+            "cpu", obs, num_steps=2, noise=acts, rtc_target=target, rtc_weights=weights
+        )
+        torch.testing.assert_close(guided[:, 0], target[:, 0])
+
 
 
 if __name__ == "__main__":

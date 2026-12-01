@@ -85,6 +85,7 @@ class PI0Pytorch(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self.rtc_max_delay = config.rtc_max_delay
         self.pi05 = config.pi05
         self.subtask_length = config.subtask_length
 
@@ -259,9 +260,9 @@ class PI0Pytorch(nn.Module):
 
         # Embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = create_sinusoidal_pos_embedding(
-            timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
+            timestep.reshape(-1), self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
         )
-        time_emb = time_emb.type(dtype=timestep.dtype)
+        time_emb = time_emb.reshape(*timestep.shape, -1).type(dtype=timestep.dtype)
 
         # Fuse timestep + action information using an MLP
         def action_proj_func(noisy_actions):
@@ -383,7 +384,15 @@ class PI0Pytorch(nn.Module):
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
 
-        time_expanded = time[:, None, None]
+        loss_mask = observation.action_loss_mask
+        if self.rtc_max_delay:
+            valid = loss_mask if loss_mask is not None else torch.ones_like(actions[..., 0], dtype=torch.bool)
+            limit = (valid.sum(-1) - 1).clamp(0, self.rtc_max_delay)
+            delay = (torch.rand(time.shape, device=time.device) * (limit + 1)).long()
+            prefix = torch.arange(actions.shape[1], device=time.device) < delay[:, None]
+            time = torch.where(prefix, 0.0, time[:, None])
+            loss_mask = valid & ~prefix
+        time_expanded = time[..., None] if time.ndim == 2 else time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
@@ -444,11 +453,10 @@ class PI0Pytorch(nn.Module):
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
         flow = F.mse_loss(u_t, v_t, reduction="none")
+        if loss_mask is not None:
+            flow = flow.masked_fill(~loss_mask[..., None], 0)
+            flow = flow * (flow.shape[1] / loss_mask.sum(1).clamp_min(1))[:, None, None]
         if self.subtask_length:
-            if observation.action_loss_mask is not None:
-                mask = observation.action_loss_mask
-                flow = flow.masked_fill(~mask[..., None], 0)
-                flow = flow * (flow.shape[1] / mask.sum(1).clamp_min(1))[:, None, None]
             return text_loss[:, None, None] + self.config.flow_loss_weight * flow
         return flow
 
@@ -459,7 +467,7 @@ class PI0Pytorch(nn.Module):
         return actions
 
     @torch.no_grad()
-    def sample_actions_with_subtask(self, device, observation, noise=None, num_steps=10):
+    def sample_actions_with_subtask(self, device, observation, noise=None, num_steps=10, rtc_target=None, rtc_weights=None):
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
@@ -494,13 +502,24 @@ class PI0Pytorch(nn.Module):
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:
             expanded_time = time.expand(bsize)
-            v_t = self.denoise_step(
-                state,
-                prefix_pad_masks,
-                past_key_values,
-                x_t,
-                expanded_time,
-            )
+            if rtc_target is not None and self.rtc_max_delay:
+                committed = rtc_weights[..., 0] == 1
+                x_t = torch.where(committed[..., None], rtc_target, x_t)
+                token_time = torch.where(committed, 0.0, expanded_time[:, None])
+                velocity = self.denoise_step(state, prefix_pad_masks, past_key_values, x_t, token_time)
+                v_t = velocity.masked_fill(committed[..., None], 0.0)
+            elif rtc_target is None:
+                v_t = self.denoise_step(state, prefix_pad_masks, past_key_values, x_t, expanded_time)
+            else:
+                with torch.enable_grad():
+                    x = x_t.detach().requires_grad_(True)
+                    velocity = self.denoise_step(state, prefix_pad_masks, past_key_values, x, expanded_time)
+                    clean = x - time * velocity
+                    residual = ((rtc_target - clean) * rtc_weights).detach()
+                    correction, = torch.autograd.grad(clean, x, grad_outputs=residual)
+                variance = time.square() + (1 - time).square()
+                gain = (variance / (time * (1 - time)).clamp_min(1e-8)).clamp_max(5.0)
+                v_t = velocity.detach() - gain * correction
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t

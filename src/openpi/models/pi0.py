@@ -67,6 +67,7 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.rtc_max_delay = config.rtc_max_delay
         self.subtask_length = config.subtask_length
         self.fast_action_length = config.fast_action_length
         self.flow_loss_weight = config.flow_loss_weight
@@ -141,12 +142,12 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, "b *steps"]
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
-        at.Float[at.Array, "b emb"] | None,
+        at.Float[at.Array, "b *steps emb"] | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -161,7 +162,8 @@ class Pi0(_model.BaseModel):
 
         action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
-        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+        time_emb = posemb_sincos(timestep.reshape(-1), self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+        time_emb = time_emb.reshape(*timestep.shape, -1)
         if self.pi05:
             # time MLP (for adaRMS)
             time_emb = self.time_mlp_in(time_emb)
@@ -264,8 +266,18 @@ class Pi0(_model.BaseModel):
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
+        if self.rtc_max_delay:
+            time_rng, delay_rng = jax.random.split(time_rng)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
-        time_expanded = time[..., None, None]
+        loss_mask = observation.action_loss_mask
+        if self.rtc_max_delay:
+            valid = loss_mask if loss_mask is not None else jnp.ones(actions.shape[:2], dtype=bool)
+            limit = jnp.minimum(self.rtc_max_delay, jnp.maximum(valid.sum(-1) - 1, 0))
+            delay = jax.random.randint(delay_rng, batch_shape, 0, limit + 1)
+            prefix = jnp.arange(self.action_horizon) < delay[:, None]
+            time = jnp.where(prefix, 0.0, time[:, None])
+            loss_mask = valid & ~prefix
+        time_expanded = time[..., None] if time.ndim == 2 else time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
@@ -295,10 +307,9 @@ class Pi0(_model.BaseModel):
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
         flow = jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        if loss_mask is not None:
+            flow = jnp.where(loss_mask, flow, 0) * (flow.shape[1] / jnp.maximum(1, loss_mask.sum(axis=1, keepdims=True)))
         if self.subtask_length:
-            if observation.action_loss_mask is not None:
-                mask = observation.action_loss_mask
-                flow = jnp.where(mask, flow, 0) * (flow.shape[1] / jnp.maximum(1, mask.sum(axis=1, keepdims=True)))
             return text_loss[:, None] + self.flow_loss_weight * flow
         return flow
 
@@ -310,11 +321,15 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        rtc_target=None,
+        rtc_weights=None,
     ) -> _model.Actions:
-        actions, _ = self.sample_actions_with_subtask(rng, observation, num_steps=num_steps, noise=noise)
+        actions, _ = self.sample_actions_with_subtask(
+            rng, observation, num_steps=num_steps, noise=noise, rtc_target=rtc_target, rtc_weights=rtc_weights
+        )
         return actions
 
-    def sample_actions_with_subtask(self, rng, observation, *, num_steps=10, noise=None):
+    def sample_actions_with_subtask(self, rng, observation, *, num_steps=10, noise=None, rtc_target=None, rtc_weights=None):
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -333,10 +348,9 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
-            x_t, time = carry
+        def velocity(x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                observation, x_t, jnp.broadcast_to(time, (batch_size,)) if time.ndim == 0 else time
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
@@ -363,7 +377,28 @@ class Pi0(_model.BaseModel):
                 adarms_cond=[None, adarms_cond],
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+        def step(carry):
+            x_t, time = carry
+            if rtc_target is not None and self.rtc_max_delay:
+                committed = rtc_weights[..., 0] == 1
+                x_t = jnp.where(committed[..., None], rtc_target, x_t)
+                token_time = jnp.where(committed, 0.0, time)
+                v_t = jnp.where(committed[..., None], 0.0, velocity(x_t, token_time))
+            elif rtc_target is None:
+                v_t = velocity(x_t, time)
+            else:
+                # OpenPI integrates from noise (t=1) to data (t=0).
+                def endpoint(x):
+                    v = velocity(x, time)
+                    return x - time * v, v
+
+                clean, pullback, v_t = jax.vjp(endpoint, x_t, has_aux=True)
+                correction, = pullback((rtc_target - clean) * rtc_weights)
+                variance = time**2 + (1 - time)**2
+                gain = jnp.minimum(5.0, variance / jnp.maximum(time * (1 - time), 1e-8))
+                v_t = v_t - gain * correction
 
             return x_t + dt * v_t, time + dt
 

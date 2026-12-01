@@ -43,3 +43,36 @@ python scripts/serve_policy.py policy:checkpoint \
 Replace `STEP` with the saved checkpoint step. Supply `images` with `head_rgb`, `left_wrist`, and `right_wrist`, the 12 joint readings in `state`, and the overall `prompt`. Each `infer` call decodes one subtask greedily and returns its text in `subtask` alongside the continuous `actions` chunk. The client decides how many actions to execute before requesting a fresh observation. There is no shared plan cache between clients. The public policy reports an error for an empty or unterminated subtask. Simulated block identities, phase, layer and material are used only by the offline labeler.
 
 This implements hierarchical robot post-training and inference. The authors’ heterogeneous pretraining corpus, high-level annotations and private deployment weights are outside this release.
+
+## Real-time chunking on XLeRobot
+
+Use `pi05_xlerobot_subtasks_rtc` to fine-tune with simulated control delay. It uses the same split and subtask/FAST supervision as the baseline. Sample a delay uniformly from zero through six ticks, capped to leave one valid action before the subtask boundary. Supply clean demonstration actions at noise time zero for the prefix. Only valid suffix actions contribute to the flow loss. Six ticks span 0.4 s at 15 Hz. Tune this initial setting using measured end-to-end latency. The preset adds no parameters. For PyTorch, use the fork's updated Transformers replacement from the repository setup instructions.
+
+```sh
+python scripts/compute_norm_stats.py --config-name pi05_xlerobot_subtasks_rtc
+python scripts/train.py pi05_xlerobot_subtasks_rtc --exp-name xlerobot-rtc
+python scripts/serve_policy.py policy:checkpoint \
+    --policy.config pi05_xlerobot_subtasks_rtc \
+    --policy.dir checkpoints/pi05_xlerobot_subtasks_rtc/xlerobot-rtc/STEP
+```
+
+Serve each checkpoint with its training configuration. With the RTC preset, the sampler holds the committed prefix fixed at each flow step. With the original XLeRobot π0.5 preset and an existing checkpoint, the sampler uses inference-time endpoint guidance with an exponentially tapered overlap and a guidance cap of five. Both presets support synchronous calls without a prefix.
+
+On the robot client, install the fork's `packages/openpi-client` and wrap its websocket policy once per control loop. The first call obtains the initial chunk. On subsequent calls the broker starts a background request after the execution stride, using the latest observation and the remaining absolute joint commands. The server expresses those commands relative to the newly observed arm positions and applies checkpoint normalization. The gripper targets stay absolute. The broker discards ticks executed while the reply was in flight. If the buffer empties first, the next tick waits for a command. Measure end-to-end inference latency and choose the delay and execution stride in controller ticks.
+
+```python
+from openpi_client.rtc_chunk_broker import RTCChunkBroker
+from openpi_client.websocket_client_policy import WebsocketClientPolicy
+
+with RTCChunkBroker(WebsocketClientPolicy("localhost", 8000), execution_steps=8, delay_steps=3) as policy:
+    # Called by the controller once per tick at the dataset's 15 Hz.
+    def control_tick(observation):
+        return policy.infer(observation)["actions"]
+
+    run_control_loop(control_tick)  # Supply the simulator or robot control loop.
+    policy.reset()  # Discard remaining commands before another episode.
+```
+
+The action expert consumes continuous commands. The language backbone also learns autoregressive FAST action tokens during training. These tokens are not decoded for execution by this hierarchical policy. The pure AR model in OpenPI is π0-FAST.
+
+See [inference-time RTC](https://www.pi.website/research/real_time_chunking), [training-time RTC](https://arxiv.org/abs/2512.05964), [FAST action tokenization](https://www.pi.website/research/fast).

@@ -779,20 +779,23 @@ _CONFIGS = [
         ),
         wandb_enabled=False,
     ),
-    TrainConfig(
-        name="pi05_xlerobot_subtasks",
-        model=pi0_config.Pi0Config(
-            pi05=True, subtask_length=32, fast_action_length=256,
-        ),
-        data=LeRobotXLeRobotDataConfig(repo_id="local/xlerobot_tabletop_stack"),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            str(pathlib.Path(__file__).resolve().parents[3] / "weights/pi05_base/params")
-        ),
-        batch_size=1,
-        num_workers=0,
-        fsdp_devices=1,
-        wandb_enabled=False,
-    ),
+    *[
+        TrainConfig(
+            name=name,
+            model=pi0_config.Pi0Config(
+                pi05=True, subtask_length=32, fast_action_length=256, rtc_max_delay=delay,
+            ),
+            data=LeRobotXLeRobotDataConfig(repo_id="local/xlerobot_tabletop_stack"),
+            weight_loader=weight_loaders.CheckpointWeightLoader(
+                str(pathlib.Path(__file__).resolve().parents[3] / "weights/pi05_base/params")
+            ),
+            batch_size=1,
+            num_workers=0,
+            fsdp_devices=1,
+            wandb_enabled=False,
+        )
+        for name, delay in (("pi05_xlerobot_subtasks", 0), ("pi05_xlerobot_subtasks_rtc", 6))
+    ],
     TrainConfig(
         name="pi05_xlerobot_tabletop_stack_preview",
         model=pi0_config.Pi0Config(pi05=True),
