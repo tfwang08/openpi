@@ -4,7 +4,7 @@ The stacking experiment uses `pi05_xlerobot_subtasks_rtc` for training and evalu
 
 ## Prepare supervision
 
-Use existing LeRobot v2.1 observations, measured states, action chunks and normalization statistics. Add `meta/subtasks.jsonl` to the dataset. Include one record per contiguous interval, ordered within each episode. The first frame is inclusive and the end frame is exclusive.
+The RTC preset reads the existing 12-joint LeRobot recordings. It converts each target to two 10D actions in left/right order. Each contains displacement in metres along the robot base axes, the first two columns of the relative rotation matrix (column by column), and absolute jaw position in radians. All steps use the measured fixed-jaw tip pose at the chunk anchor. Relative rotation is target rotation times anchor rotation transposed. State remains 12 measured joint values. Run the statistics command below for the new action representation before training a fresh checkpoint. Add `meta/subtasks.jsonl` to the dataset. Include one record per contiguous interval, ordered within each episode. The first frame is inclusive and the end frame is exclusive.
 
 ```json
 {"episode_index":0,"start_frame":0,"end_frame":120,"instruction":"Stack all the blocks on the table into one tower.","subtask":"Pick up the purple block with the right gripper."}
@@ -56,7 +56,7 @@ python scripts/eval_xlerobot_rtc.py --port 8000
 
 Serve each checkpoint with its training configuration. The RTC stacking preset requires an explicit episode start or queued actions on every request. The broker handles both automatically. The original `pi05_xlerobot_subtasks` configuration remains available for older checkpoints.
 
-On the robot client, install the fork's `packages/openpi-client` and wrap its websocket policy once per control loop. The first call obtains the initial chunk. On subsequent calls the broker starts a background request after the execution stride, using the latest observation and the remaining absolute joint commands. The server expresses those commands relative to the newly observed arm positions and applies checkpoint normalization. The gripper targets stay absolute. The broker discards ticks executed while the reply was in flight. If the buffer empties first, the next tick waits for a command. Measure end-to-end inference latency and choose the delay and execution stride in controller ticks.
+On the robot client, install the fork's `packages/openpi-client` and wrap its websocket policy once per control loop. The first call obtains the initial chunk. On subsequent calls the broker starts a background request after the execution stride, using the latest observation and the remaining absolute joint commands. The server uses forward kinematics to re-encode those commands relative to the new TCP poses and applies checkpoint normalization. It converts predicted poses to joint commands with bounded five-joint IK. Unreachable poses are approximated. The gripper targets stay absolute. The broker discards ticks executed while the reply was in flight. If the buffer empties first, the next tick waits for a command. Measure end-to-end inference latency and choose the delay and execution stride in controller ticks.
 
 ```python
 from openpi_client.rtc_chunk_broker import RTCChunkBroker

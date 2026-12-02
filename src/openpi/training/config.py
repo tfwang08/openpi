@@ -284,6 +284,8 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class LeRobotXLeRobotDataConfig(DataConfigFactory):
+    cartesian: bool = False
+
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         hierarchical = getattr(model_config, "subtask_length", 0) > 0
@@ -298,6 +300,11 @@ class LeRobotXLeRobotDataConfig(DataConfigFactory):
             inputs=[xlerobot_policy.XLeRobotInputs(), _transforms.DeltaActions(xlerobot_policy.ARM_DELTA_MASK)],
             outputs=[_transforms.AbsoluteActions(xlerobot_policy.ARM_DELTA_MASK), xlerobot_policy.XLeRobotOutputs()],
         )
+        if self.cartesian:
+            data_transforms = _transforms.Group(
+                inputs=[xlerobot_policy.XLeRobotInputs(cartesian=True)],
+                outputs=[xlerobot_policy.XLeRobotOutputs(cartesian=True)],
+            )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack,
@@ -785,7 +792,11 @@ _CONFIGS = [
             model=pi0_config.Pi0Config(
                 pi05=True, subtask_length=32, fast_action_length=256, rtc_max_delay=delay,
             ),
-            data=LeRobotXLeRobotDataConfig(repo_id="local/xlerobot_tabletop_stack"),
+            data=LeRobotXLeRobotDataConfig(
+                repo_id="local/xlerobot_tabletop_stack",
+                cartesian=bool(delay),
+                assets=AssetsConfig(asset_id="local/xlerobot_tabletop_stack_eef20_v1" if delay else None),
+            ),
             weight_loader=weight_loaders.CheckpointWeightLoader(
                 str(pathlib.Path(__file__).resolve().parents[3] / "weights/pi05_base/params")
             ),

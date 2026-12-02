@@ -5,6 +5,7 @@ import dataclasses
 import numpy as np
 
 from openpi import transforms
+from openpi.policies import xlerobot_cartesian
 
 CAMERA_KEYS = {
     "head_rgb": "base_0_rgb",
@@ -20,6 +21,8 @@ ARM_DELTA_MASK = transforms.make_bool_mask(5, -1, 5, -1)
 
 @dataclasses.dataclass(frozen=True)
 class XLeRobotInputs(transforms.DataTransformFn):
+    cartesian: bool = False
+
     def __call__(self, data: dict) -> dict:
         images = {}
         for camera, name in CAMERA_KEYS.items():
@@ -41,7 +44,7 @@ class XLeRobotInputs(transforms.DataTransformFn):
             actions = np.asarray(data["actions"], dtype=np.float32)
             if actions.ndim != 2 or actions.shape[-1] != len(JOINT_NAMES) or not np.isfinite(actions).all():
                 raise ValueError(f"Invalid XLeRobot action chunk: {actions.shape}")
-            result["actions"] = actions.copy()
+            result["actions"] = xlerobot_cartesian.encode(state, actions) if self.cartesian else actions.copy()
         if "actions" in data and "subtask" in data:
             result["subtask"] = data["subtask"]
             result["action_loss_mask"] = data["action_loss_mask"]
@@ -52,6 +55,10 @@ class XLeRobotInputs(transforms.DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class XLeRobotOutputs(transforms.DataTransformFn):
+    cartesian: bool = False
+
     def __call__(self, data: dict) -> dict:
+        if self.cartesian:
+            return {"actions": xlerobot_cartesian.decode(np.asarray(data["state"]), np.asarray(data["actions"]))}
         return {"actions": np.asarray(data["actions"])[..., :len(JOINT_NAMES)]}
 
